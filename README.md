@@ -129,6 +129,54 @@ of instances still requesting it, so remove a version only once no instance refe
 Check out the [Kubernetes Controllers concept](https://ocm.software/docs/concepts/kubernetes-controllers/) and our guides, e.g.
 [Deploy Helm Charts](https://ocm.software/docs/getting-started/deploy-helm-charts/).
 
+## Controllers on the platform cluster
+
+The default `--service-controller-cluster=mcp` installs `ocm-k8s-toolkit` into `ocm-k8s-toolkit-system` on the MCP.
+Use `--service-controller-cluster=platform` for an MCP API without worker nodes,
+including a KCP workspace. This mode installs the `ocm-k8s-toolkit` controller pods into the
+existing platform cluster's stable tenant namespace for the service instance. It does not request
+or provision a workload cluster.
+
+The platform cluster must run the Flux source and Helm controllers. The provider
+needs write access to Namespaces, Secrets, and Flux resources in the instance namespace.
+The MCP must already expose the `delivery.ocm.software` APIs. In this mode the `HelmRelease`
+skips CRD installation and uses `opencontrolplane-runtime/pkg/serviceprovider/remoteplacement`
+Kustomize post-renderers to strip chart-rendered `CustomResourceDefinition` and RBAC
+resources (`ClusterRole`, `ClusterRoleBinding`, `Role`, `RoleBinding`), disable
+ServiceAccount token automounting on the `control-plane=controller-manager` Deployment,
+mount `sp-ocm-mcp-access` through `KUBECONFIG`, and annotate pods with
+`open-control-plane.io/mcp-credential-hash` so pods roll out when credentials rotate.
+Chart-specific settings for remote mode (such as disabling webhooks, deployers, and
+leader election, which cannot read the disabled platform ServiceAccount namespace file)
+are configured through `ProviderConfig.spec.versions[].helmValues`.
+Any `manager.imagePullSecrets` are replicated into the instance namespace on the platform
+cluster instead of the MCP.
+
+Deletion still blocks while `Repository` resources remain on the MCP and uninstalls the
+`HelmRelease` and `OCIRepository` before removing `sp-ocm-mcp-access`. Choose the placement
+before installing a service; moving an existing installation between clusters is not a
+supported migration operation.
+
+## Shared onboarding mode
+
+Set `--onboarding-kubeconfig-label=openmcp.cloud/onboarding-kubeconfig` to
+watch labelled kubeconfig Secrets in the provider pod namespace. This uses the
+kubeconfig provider from `multicluster-runtime`; it does not require a KCP-specific
+provider in this binary. Leave the flag empty for the existing single onboarding
+cluster mode.
+
+Each Secret must have the selected label set to `"true"`, a `kubeconfig` data
+entry, and a name equal to its globally unique onboarding namespace. Only `OCM`
+objects in that namespace are accepted. The installation supplies and rotates the
+credentials and removes the Secret after service cleanup. Use a separate
+registration namespace for each provider and restrict Secret writes to the
+registration owner.
+
+This mode shares the service-provider process across tenants without combining
+managed service instances. Combine it with `--service-controller-cluster=platform`
+when tenant APIs have no worker nodes. The installation must provision the service
+API before registration; the single-cluster `init` command is not used in this mode.
+
 ## Running E2E Tests
 
 ```shell

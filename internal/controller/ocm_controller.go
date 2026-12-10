@@ -22,6 +22,7 @@ import (
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/kustomize"
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	ctrlutils "github.com/openmcp-project/controller-utils/pkg/controller"
@@ -42,6 +43,7 @@ import (
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	spruntime "github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/remoteplacement"
 
 	apiv1alpha1 "github.com/open-component-model/service-provider-ocm/api/v1alpha1"
 )
@@ -66,6 +68,13 @@ const (
 	// user's ocm resources have been removed and deletion may proceed.
 	deletionBlockedRequeue = 10 * time.Second
 
+	// RemoteCredentialName is the managed copy of the MCP kubeconfig Secret on the platform cluster.
+	RemoteCredentialName = "sp-ocm-mcp-access"
+	// remoteContainerName is the controller container name in the ocm-k8s-toolkit Deployment.
+	remoteContainerName = "manager"
+	// remoteDeploymentLabelSelector scopes the Kustomize Deployment patch to the controller manager Deployment.
+	remoteDeploymentLabelSelector = "control-plane=controller-manager"
+
 	// conditionReasonError is the Ready condition reason used when a reconcile step fails.
 	conditionReasonError = "ReconcileError"
 )
@@ -78,6 +87,12 @@ type OCMReconciler struct {
 	PlatformCluster *clusters.Cluster
 	// PodNamespace is the namespace where this controller is deployed in.
 	PodNamespace string
+	// Placement selects where the managed ocm-k8s-toolkit controller is installed (mcp or platform).
+	Placement remoteplacement.Placement
+}
+
+func (r *OCMReconciler) controllersOnPlatform() bool {
+	return r.Placement.IsPlatform()
 }
 
 // CreateOrUpdate is called on every add or update event
@@ -101,14 +116,16 @@ func (r *OCMReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 	}
 	l.Info("resolved requested version", "version", version.Version, "chartVersion", version.ChartVersion, "chartURL", version.GetChartURL())
 
-	prefixedSecretName, err := prefixSecretName(version.ChartPullSecret)
+	postRenderers, err := r.preparePlacement(ctx, tenantNamespace, clusterCtx)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("error prefixing chart pull secret %q: %w", version.ChartPullSecret, err)
+		spruntime.StatusProgressing(svcobj, conditionReasonError, err.Error())
+		return ctrl.Result{}, err
 	}
 
-	if err := r.replicateChartPullSecret(ctx, version.ChartPullSecret, types.NamespacedName{Name: prefixedSecretName, Namespace: tenantNamespace}); err != nil {
+	prefixedSecretName, err := r.reconcileChartPullSecret(ctx, version.ChartPullSecret, tenantNamespace)
+	if err != nil {
 		spruntime.StatusProgressing(svcobj, conditionReasonError, err.Error())
-		return ctrl.Result{}, fmt.Errorf("failed to replicate chart pull secret: %w", err)
+		return ctrl.Result{}, err
 	}
 
 	ociRepo, err := r.createOrUpdateOCIRepository(ctx, version.GetChartURL(), version.ChartVersion, prefixedSecretName, tenantNamespace)
@@ -116,11 +133,11 @@ func (r *OCMReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 		spruntime.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile OCI Repository: %w", err)
 	}
-	if err := r.replicateMCPImagePullSecrets(ctx, clusterCtx.MCPCluster, version.HelmValues); err != nil {
+	if err := r.replicateImagePullSecrets(ctx, tenantNamespace, clusterCtx.MCPCluster, version.HelmValues); err != nil {
 		spruntime.StatusProgressing(svcobj, conditionReasonError, err.Error())
-		return ctrl.Result{}, fmt.Errorf("failed to replicate MCP image pull secrets: %w", err)
+		return ctrl.Result{}, fmt.Errorf("failed to replicate image pull secrets: %w", err)
 	}
-	helmRel, err := r.createOrUpdateHelmRelease(ctx, tenantNamespace, version.HelmValues, clusterCtx)
+	helmRel, err := r.createOrUpdateHelmRelease(ctx, tenantNamespace, version.HelmValues, postRenderers, clusterCtx)
 	if err != nil {
 		spruntime.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile HelmRelease: %w", err)
@@ -186,6 +203,37 @@ func (r *OCMReconciler) Delete(ctx context.Context, obj *apiv1alpha1.OCM, _ *api
 
 	obj.Status.Resources = managedResources(tenantNamespace, apiv1alpha1.Terminating)
 
+	objectsStillExist, err := r.deleteManagedObjects(ctx, tenantNamespace)
+	if err != nil {
+		spruntime.StatusTerminatingWithReason(obj, conditionReasonError, err.Error())
+		return ctrl.Result{}, err
+	}
+	if objectsStillExist {
+		return ctrl.Result{
+			RequeueAfter: time.Second * 10,
+		}, nil
+	}
+
+	// Retain the copied MCP credential until both HelmRelease and OCIRepository are gone.
+	if r.controllersOnPlatform() {
+		credStillExists, err := remoteplacement.DeleteCredential(ctx, r.PlatformCluster.Client(), tenantNamespace, RemoteCredentialName)
+		if err != nil {
+			spruntime.StatusTerminatingWithReason(obj, conditionReasonError, err.Error())
+			return ctrl.Result{}, err
+		}
+		if credStillExists {
+			return ctrl.Result{
+				RequeueAfter: time.Second * 10,
+			}, nil
+		}
+	}
+
+	obj.Status.Resources = nil
+	spruntime.StatusReady(obj)
+	return ctrl.Result{}, nil
+}
+
+func (r *OCMReconciler) deleteManagedObjects(ctx context.Context, tenantNamespace string) (bool, error) {
 	objects := []client.Object{
 		&sourcev1.OCIRepository{
 			ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
@@ -198,23 +246,64 @@ func (r *OCMReconciler) Delete(ctx context.Context, obj *apiv1alpha1.OCM, _ *api
 	objectsStillExist := false
 	for _, managedObj := range objects {
 		if err := r.PlatformCluster.Client().Delete(ctx, managedObj); client.IgnoreNotFound(err) != nil {
-			spruntime.StatusTerminatingWithReason(obj, conditionReasonError, err.Error())
-			return ctrl.Result{}, fmt.Errorf("delete object failed: %w", err)
+			return false, fmt.Errorf("delete object failed: %w", err)
 		}
-		if err := r.PlatformCluster.Client().Get(ctx, client.ObjectKeyFromObject(managedObj), managedObj); !apierrors.IsNotFound(err) {
+		err := r.PlatformCluster.Client().Get(ctx, client.ObjectKeyFromObject(managedObj), managedObj)
+		if err == nil {
 			objectsStillExist = true
+		} else if !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("failed to check deletion status of %s: %w", managedObj.GetName(), err)
 		}
 	}
+	return objectsStillExist, nil
+}
 
-	if objectsStillExist {
-		return ctrl.Result{
-			RequeueAfter: time.Second * 10,
-		}, nil
+func (r *OCMReconciler) preparePlacement(ctx context.Context, tenantNamespace string, clusterCtx clusteraccess.ClusterContext) ([]helmv2.PostRenderer, error) {
+	if !r.controllersOnPlatform() {
+		return nil, nil
 	}
+	if err := remoteplacement.EnsureNamespace(ctx, r.PlatformCluster.Client(), tenantNamespace); err != nil {
+		return nil, err
+	}
+	credentialHash, err := remoteplacement.EnsureCredential(ctx, r.PlatformCluster.Client(), tenantNamespace, RemoteCredentialName, clusterCtx.MCPAccessSecretKey)
+	if err != nil {
+		return nil, err
+	}
+	specs, err := remoteplacement.PostRenderPatches(remoteplacement.DeploymentPatchOptions{
+		CredentialSecret:        RemoteCredentialName,
+		CredentialHash:          credentialHash,
+		ContainerName:           remoteContainerName,
+		DeploymentLabelSelector: remoteDeploymentLabelSelector,
+	})
+	if err != nil {
+		return nil, err
+	}
+	patches := make([]kustomize.Patch, 0, len(specs))
+	for _, s := range specs {
+		patches = append(patches, kustomize.Patch{
+			Target: &kustomize.Selector{
+				Kind:          s.TargetKind,
+				Name:          s.TargetName,
+				LabelSelector: s.TargetLabelSelector,
+			},
+			Patch: s.Patch,
+		})
+	}
+	return []helmv2.PostRenderer{{Kustomize: &helmv2.Kustomize{Patches: patches}}}, nil
+}
 
-	obj.Status.Resources = nil
-	spruntime.StatusReady(obj)
-	return ctrl.Result{}, nil
+func (r *OCMReconciler) reconcileChartPullSecret(ctx context.Context, secretName, tenantNamespace string) (string, error) {
+	prefixedSecretName, err := prefixSecretName(secretName)
+	if err != nil {
+		return "", fmt.Errorf("error prefixing chart pull secret %q: %w", secretName, err)
+	}
+	if r.controllersOnPlatform() && prefixedSecretName == RemoteCredentialName {
+		return "", fmt.Errorf("chart pull secret %q collides with reserved MCP credential secret name %q", secretName, RemoteCredentialName)
+	}
+	if err := r.replicateChartPullSecret(ctx, secretName, types.NamespacedName{Name: prefixedSecretName, Namespace: tenantNamespace}); err != nil {
+		return "", fmt.Errorf("failed to replicate chart pull secret: %w", err)
+	}
+	return prefixedSecretName, nil
 }
 
 // repositoriesBlockDeletion reports whether the control plane still has ocm
@@ -331,15 +420,12 @@ func (r *OCMReconciler) replicateChartPullSecret(ctx context.Context, secretName
 	return nil
 }
 
-// replicateMCPImagePullSecrets copies every secret referenced under
+// replicateImagePullSecrets copies every secret referenced under
 // `manager.imagePullSecrets` in the version's Helm values from the controller's
-// own namespace on the platform cluster into the ocm-k8s-toolkit-system namespace
-// on the MCP cluster, so the deployed controller can pull its images from private
-// registries. The target namespace is created if it does not exist.
-//
-// Cleanup is not required: when the MCP is torn down or the chart namespace is
-// removed, the copied secrets are garbage-collected with it.
-func (r *OCMReconciler) replicateMCPImagePullSecrets(ctx context.Context, mcpCluster *clusters.Cluster, values *apiextensionsv1.JSON) error {
+// own namespace on the platform cluster into either the tenant namespace on the
+// platform cluster (platform placement) or the ocm-k8s-toolkit-system namespace
+// on the MCP cluster (mcp placement).
+func (r *OCMReconciler) replicateImagePullSecrets(ctx context.Context, tenantNamespace string, mcpCluster *clusters.Cluster, values *apiextensionsv1.JSON) error {
 	helmValues, err := ExtractHelmValues(values)
 	if err != nil {
 		return err
@@ -347,19 +433,33 @@ func (r *OCMReconciler) replicateMCPImagePullSecrets(ctx context.Context, mcpClu
 	if len(helmValues.Manager.ImagePullSecrets) == 0 {
 		return nil
 	}
-	if mcpCluster == nil {
-		return fmt.Errorf("mcp cluster is required to replicate image pull secrets but was nil")
+
+	targetCluster := mcpCluster
+	targetNamespace := OcmSystemNamespace
+	ensureNamespace := true
+	if r.controllersOnPlatform() {
+		targetCluster = r.PlatformCluster
+		targetNamespace = tenantNamespace
+		ensureNamespace = false
+	}
+	if targetCluster == nil {
+		return fmt.Errorf("target cluster is required to replicate image pull secrets but was nil")
 	}
 
 	platformClient := r.PlatformCluster.Client()
-	mcpClient := mcpCluster.Client()
+	targetClient := targetCluster.Client()
 
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: OcmSystemNamespace}}
-	if _, err := ctrl.CreateOrUpdate(ctx, mcpClient, ns, func() error { return nil }); err != nil {
-		return fmt.Errorf("failed to ensure namespace %q on mcp cluster: %w", OcmSystemNamespace, err)
+	if ensureNamespace {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: targetNamespace}}
+		if _, err := ctrl.CreateOrUpdate(ctx, targetClient, ns, func() error { return nil }); err != nil {
+			return fmt.Errorf("failed to ensure namespace %q on target cluster: %w", targetNamespace, err)
+		}
 	}
 
 	for _, ref := range helmValues.Manager.ImagePullSecrets {
+		if r.controllersOnPlatform() && ref.Name == RemoteCredentialName {
+			return fmt.Errorf("image pull secret %q collides with reserved MCP credential secret name", ref.Name)
+		}
 		source := &corev1.Secret{}
 		sourceKey := client.ObjectKey{Name: ref.Name, Namespace: r.PodNamespace}
 		if err := platformClient.Get(ctx, sourceKey, source); err != nil {
@@ -368,15 +468,15 @@ func (r *OCMReconciler) replicateMCPImagePullSecrets(ctx context.Context, mcpClu
 		target := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      ref.Name,
-				Namespace: OcmSystemNamespace,
+				Namespace: targetNamespace,
 			},
 		}
-		if _, err := ctrl.CreateOrUpdate(ctx, mcpClient, target, func() error {
+		if _, err := ctrl.CreateOrUpdate(ctx, targetClient, target, func() error {
 			target.Data = source.Data
 			target.Type = source.Type
 			return nil
 		}); err != nil {
-			return fmt.Errorf("failed to replicate image pull secret %q to mcp namespace %q: %w", ref.Name, OcmSystemNamespace, err)
+			return fmt.Errorf("failed to replicate image pull secret %q to namespace %q: %w", ref.Name, targetNamespace, err)
 		}
 	}
 	return nil
@@ -402,8 +502,8 @@ func (r *OCMReconciler) createOrUpdateOCIRepository(ctx context.Context, chartUR
 	return managedObj, nil
 }
 
-func (r *OCMReconciler) createOrUpdateHelmRelease(ctx context.Context, namespace string, values *apiextensionsv1.JSON, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
-	helmRelease, err := r.createHelmRelease(namespace, values, clusterCtx)
+func (r *OCMReconciler) createOrUpdateHelmRelease(ctx context.Context, namespace string, values *apiextensionsv1.JSON, postRenderers []helmv2.PostRenderer, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
+	helmRelease, err := r.createHelmRelease(namespace, values, postRenderers, clusterCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create helm release: %w", err)
 	}
@@ -447,26 +547,47 @@ func createOciRepository(chartURL, secretName, chartVersion, namespace string) *
 	}
 }
 
-func (r *OCMReconciler) createHelmRelease(namespace string, helmValues *apiextensionsv1.JSON, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
+func (r *OCMReconciler) createHelmRelease(namespace string, helmValues *apiextensionsv1.JSON, postRenderers []helmv2.PostRenderer, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
+	releaseName := apiv1alpha1.DefaultReleaseName
+	targetNamespace := OcmSystemNamespace
+	installCRDs := helmv2.Create
+	upgradeCRDs := helmv2.CreateReplace
+	createNamespace := true
+	kubeConfig := &meta.KubeConfigReference{
+		SecretRef: &meta.SecretKeyReference{
+			Name: clusterCtx.MCPAccessSecretKey.Name,
+			Key:  "kubeconfig",
+		},
+	}
+
+	if r.controllersOnPlatform() {
+		releaseName = fmt.Sprintf("%s-ocm", namespace)
+		targetNamespace = namespace
+		installCRDs = helmv2.Skip
+		upgradeCRDs = helmv2.Skip
+		createNamespace = false
+		kubeConfig = nil
+	}
+
 	return &helmv2.HelmRelease{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      HelmReleaseName,
 			Namespace: namespace,
 		},
 		Spec: helmv2.HelmReleaseSpec{
-			ReleaseName:      apiv1alpha1.DefaultReleaseName,
+			ReleaseName:      releaseName,
 			Interval:         metav1.Duration{Duration: time.Minute},
-			TargetNamespace:  OcmSystemNamespace,
-			StorageNamespace: OcmSystemNamespace,
+			TargetNamespace:  targetNamespace,
+			StorageNamespace: targetNamespace,
 			Install: &helmv2.Install{
-				CRDs:            helmv2.Create,
-				CreateNamespace: true,
+				CRDs:            installCRDs,
+				CreateNamespace: createNamespace,
 				Remediation: &helmv2.InstallRemediation{
 					Retries: 3,
 				},
 			},
 			Upgrade: &helmv2.Upgrade{
-				CRDs:          helmv2.CreateReplace,
+				CRDs:          upgradeCRDs,
 				CleanupOnFail: true,
 				Remediation: &helmv2.UpgradeRemediation{
 					Retries:  3,
@@ -478,13 +599,9 @@ func (r *OCMReconciler) createHelmRelease(namespace string, helmValues *apiexten
 				Name:      OCIRepositoryName,
 				Namespace: namespace,
 			},
-			Values: helmValues,
-			KubeConfig: &meta.KubeConfigReference{
-				SecretRef: &meta.SecretKeyReference{
-					Name: clusterCtx.MCPAccessSecretKey.Name,
-					Key:  "kubeconfig",
-				},
-			},
+			Values:        helmValues,
+			PostRenderers: postRenderers,
+			KubeConfig:    kubeConfig,
 		},
 	}, nil
 }
