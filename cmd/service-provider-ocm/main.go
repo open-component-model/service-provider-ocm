@@ -38,6 +38,7 @@ import (
 	openmcpconst "github.com/openmcp-project/openmcp-operator/api/constants"
 	providerv1alpha1 "github.com/openmcp-project/openmcp-operator/api/provider/v1alpha1"
 	"github.com/openmcp-project/openmcp-operator/lib/clusteraccess"
+	"github.com/openmcp-project/openmcp-operator/lib/clusteraccess/advanced"
 	"github.com/openmcp-project/openmcp-operator/lib/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -51,11 +52,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/open-component-model/service-provider-ocm/api/crds"
 
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/remoteplacement"
 
 	ocmsv1alpha1 "github.com/open-component-model/service-provider-ocm/api/v1alpha1"
 	"github.com/open-component-model/service-provider-ocm/internal/controller"
@@ -107,6 +110,7 @@ func main() {
 
 	var command string
 	var environment, providerName string
+	var controllerClusterName, onboardingSecretLabel string
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -134,6 +138,10 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.StringVar(&controllerClusterName, "service-controller-cluster", string(remoteplacement.PlacementMCP),
+		"Cluster where service controllers run: mcp or platform")
+	flag.StringVar(&onboardingSecretLabel, "onboarding-kubeconfig-label", "",
+		"Watch labelled kubeconfig Secrets in the pod namespace instead of requesting one onboarding cluster")
 
 	logging.InitFlags(flag.CommandLine) // add standard logging flags
 
@@ -144,6 +152,11 @@ func main() {
 	}
 
 	flag.Parse()
+	controllerCluster := remoteplacement.Placement(controllerClusterName)
+	if err := controllerCluster.Validate(); err != nil {
+		setupLog.Error(err, "invalid service controller cluster")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -278,14 +291,18 @@ func main() {
 		return
 	}
 	// run (sp controller deployment)
-	onboardingCluster, err := clusterAccessManager.CreateAndWaitForCluster(ctx, "onboarding-run",
-		clustersv1alpha1.PURPOSE_ONBOARDING, onboardingScheme, adminPermissions)
-	if err != nil {
-		setupLog.Error(err, "Failed to create and wait for onboarding cluster access")
+	var onboardingCluster *clusters.Cluster
+	if onboardingSecretLabel == "" {
+		onboardingCluster, err = clusterAccessManager.CreateAndWaitForCluster(ctx, "onboarding-run",
+			clustersv1alpha1.PURPOSE_ONBOARDING, onboardingScheme, adminPermissions)
+		if err != nil {
+			setupLog.Error(err, "Failed to create and wait for onboarding cluster access")
+			os.Exit(1)
+		}
 	}
 	// end sp specifics
 
-	mgr, err := ctrl.NewManager(onboardingCluster.RESTConfig(), ctrl.Options{
+	mgr, multiMgr, err := remoteplacement.NewOnboardingManagers(platformCluster, onboardingCluster, podNamespace, onboardingSecretLabel, ctrl.Options{
 		Scheme:                 onboardingScheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
@@ -303,7 +320,7 @@ func main() {
 		// if you are doing or is intended to do any operation such as perform cleanups
 		// after the manager stops then its usage might be unsafe.
 		// LeaderElectionReleaseOnCancel: true,
-	})
+	}, onboardingScheme)
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
@@ -313,28 +330,69 @@ func main() {
 		os.Exit(1)
 	}
 
-	spr := serviceprovider.NewAPIReconcilerBuilder[*ocmsv1alpha1.OCM, *ocmsv1alpha1.ProviderConfig]().
+	tokenAccessConfig := &clustersv1alpha1.TokenConfig{
+		Permissions: adminPermissions,
+		RoleRefs: []common.RoleRef{
+			{
+				Name: "cluster-admin",
+				Kind: "ClusterRole",
+			},
+		},
+	}
+
+	mcpClusterRequest := advanced.ExistingClusterRequest("mcp", "mcp", func(req reconcile.Request, _ ...any) (*common.ObjectReference, error) {
+		namespace, err := utils.StableMCPNamespace(req.Name, req.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		return &common.ObjectReference{
+			Name:      req.Name,
+			Namespace: namespace,
+		}, nil
+	}).
+		WithNamespaceGenerator(advanced.DefaultNamespaceGeneratorForMCP).
+		WithTokenAccess(tokenAccessConfig).
+		WithScheme(mcpScheme).
+		Build()
+
+	// The name here for the controller is quite important as it will result in the generated name for access requests and secrets.
+	// In shared multicluster mode, use the resource Kind ("OCM") so openmcp-operator's workspace access controller admits the AccessRequest.
+	accessControllerName := ocmsv1alpha1.GroupVersion.Group
+	if multiMgr != nil {
+		accessControllerName = "OCM"
+	}
+	car := advanced.NewClusterAccessReconciler(platformCluster.Client(), accessControllerName).
+		WithManagedLabels(func(controllerName string, req reconcile.Request, reg advanced.ClusterRegistration) (string, string, map[string]string) {
+			_, managedPurpose, _ := advanced.DefaultManagedLabelGenerator(controllerName, req, reg)
+			return controllerName, managedPurpose, map[string]string{
+				openmcpconst.OnboardingNameLabel:      req.Name,
+				openmcpconst.OnboardingNamespaceLabel: req.Namespace,
+			}
+		}).
+		WithRetryInterval(10 * time.Second).
+		Register(mcpClusterRequest)
+
+	reconcilerBuilder := serviceprovider.NewAPIReconcilerBuilder[*ocmsv1alpha1.OCM, *ocmsv1alpha1.ProviderConfig]().
 		EmptyObjectProvider(func() *ocmsv1alpha1.OCM { return &ocmsv1alpha1.OCM{} }).
 		EmptyConfigProvider(func() *ocmsv1alpha1.ProviderConfig { return &ocmsv1alpha1.ProviderConfig{} }).
 		PlatformCluster(platformCluster).
-		OnboardingCluster(onboardingCluster).
 		WorkloadCluster(false).
 		Reconciler(&controller.OCMReconciler{
 			OnboardingCluster: onboardingCluster,
 			PlatformCluster:   platformCluster,
 			PodNamespace:      podNamespace,
+			Placement:         controllerCluster,
 		}).
-		// The name here for the controller is quite important as it will result in the generated name for access requests and secrets.
-		ClusterAccessReconciler(clusteraccess.NewClusterAccessReconciler(platformCluster.Client(), ocmsv1alpha1.GroupVersion.Group).
-			WithMCPScheme(mcpScheme).
-			WithRetryInterval(10 * time.Second).
-			WithMCPPermissions(adminPermissions).WithMCPRoleRefs([]common.RoleRef{
-			{
-				Name: "cluster-admin",
-				Kind: "ClusterRole",
-			}})).
-		MustBuild()
-	if err := spr.SetupWithManager(mgr, providerName); err != nil {
+		AdvancedClusterAccessReconciler(car)
+
+	if multiMgr != nil {
+		spr := reconcilerBuilder.MulticlusterAccessKey(remoteplacement.RegisteredNamespaceAccessKey).MustBuildMulticluster()
+		err = spr.SetupWithMulticlusterManager(multiMgr, providerName)
+	} else {
+		spr := reconcilerBuilder.OnboardingCluster(onboardingCluster).MustBuild()
+		err = spr.SetupWithManager(mgr, providerName)
+	}
+	if err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", providerName)
 		os.Exit(1)
 	}
@@ -351,7 +409,11 @@ func main() {
 	}
 
 	setupLog.Info("starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	startManager := mgr.Start
+	if multiMgr != nil {
+		startManager = multiMgr.Start
+	}
+	if err := startManager(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
