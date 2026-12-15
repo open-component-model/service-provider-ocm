@@ -355,30 +355,47 @@ func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha
 
 // helmReleaseStatus is resourceStatus for the HelmRelease. The chart version is set on the OCIRepository,
 // so a version change doesn't change the HelmRelease's generation, and its Ready or Stalled condition can
-// still belong to the previous chart. helm-controller records the digest of the artifact it last
-// attempted; until that matches the OCIRepository's current artifact, the HelmRelease is Progressing.
+// still belong to the previous chart. helm-controller records the artifact revision it last attempted;
+// until that refers to the OCIRepository's current artifact, the HelmRelease is Progressing.
 func helmReleaseStatus(hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository) (apiv1alpha1.InstancePhase, string) {
 	phase, msg := resourceStatus(hr.Generation, hr.Status.Conditions)
 	if phase == apiv1alpha1.Progressing {
+		return phase, msg
+	}
+	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
+	if hr.Status.LastAttemptedRevisionDigest == "" && apimeta.IsStatusConditionTrue(hr.Status.Conditions, meta.StalledCondition) {
 		return phase, msg
 	}
 	// phase is Ready or Failed, both referring to the chart helm-controller last attempted. If that
 	// isn't the OCIRepository's current artifact, the verdict belongs to an older chart the HelmRelease
 	// hasn't caught up to yet, so it is still progressing. With no current artifact there is nothing to
 	// catch up to, so keep the HelmRelease's own verdict rather than masking a failure as progress.
-	if ociRepo.Status.Artifact != nil && hr.Status.LastAttemptedRevisionDigest != artifactDigest(ociRepo.Status.Artifact.Revision) {
-		return apiv1alpha1.Progressing, "Waiting for Flux to apply the current chart"
+	// Flux's own Ready message is kept, as it can explain why the current chart isn't applied yet, e.g. an
+	// error helm-controller hit before it recorded the new revision.
+	if ociRepo.Status.Artifact != nil && !attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, ociRepo.Status.Artifact.Revision) {
+		waitMsg := "Waiting for Flux to apply the current chart"
+		if ready := apimeta.FindStatusCondition(hr.Status.Conditions, meta.ReadyCondition); ready != nil && ready.Status == metav1.ConditionFalse && ready.Message != "" {
+			waitMsg += ": " + ready.Message
+		}
+		return apiv1alpha1.Progressing, waitMsg
 	}
 	return phase, msg
 }
 
 // artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
-// "<tag>@<digest>" or "<digest>". helm-controller stores the same value as lastAttemptedRevisionDigest.
+// "<tag>@<digest>" or "<digest>".
 func artifactDigest(revision string) string {
 	if _, digest, found := strings.Cut(revision, "@"); found {
 		return digest
 	}
 	return revision
+}
+
+// attemptedArtifact reports whether a HelmRelease's lastAttemptedRevisionDigest refers to the OCIRepository
+// artifact revision. helm-controller records only the digest part of "<tag>@<digest>" for a semver tag and the
+// whole revision for any other tag (mutateChartWithSourceRevision).
+func attemptedArtifact(lastAttemptedRevisionDigest, revision string) bool {
+	return lastAttemptedRevisionDigest == revision || lastAttemptedRevisionDigest == artifactDigest(revision)
 }
 
 // replicateChartPullSecret copies the named secret from the controller's namespace into the
