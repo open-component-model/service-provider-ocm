@@ -3,13 +3,13 @@ module github.com/open-component-model/service-provider-ocm
 go 1.27.4
 
 require (
-	github.com/fluxcd/helm-controller/api v1.7.2
+	github.com/fluxcd/helm-controller/api v1.7.3
 	github.com/fluxcd/pkg/apis/meta v1.40.0
-	github.com/fluxcd/source-controller/api v1.10.2
+	github.com/fluxcd/source-controller/api v1.10.3
 	github.com/openmcp-project/controller-utils v0.35.0
 	github.com/openmcp-project/opencontrolplane-runtime v1.4.2
-	github.com/openmcp-project/openmcp-operator/api v1.4.5
-	github.com/openmcp-project/openmcp-operator/lib v1.4.5
+	github.com/openmcp-project/openmcp-operator/api v1.4.6
+	github.com/openmcp-project/openmcp-operator/lib v1.4.6
 	github.com/openmcp-project/openmcp-testing v1.4.2
 	github.com/spf13/pflag v1.1.0
 	github.com/stretchr/testify v1.12.1
